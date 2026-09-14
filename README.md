@@ -13,6 +13,10 @@ not expose other apps' status items. The helper finds them through the macOS
 Accessibility API and activates them with `AXPress`. It only falls back to a
 freshly resolved right-click when an item does not expose a context-menu action.
 
+This project was forked from the
+[Search Status Menu extension](https://github.com/loudoguno/raycast/tree/main/extensions/Search_Status_Menu)
+in the `loudoguno/raycast` repository.
+
 ## Run locally
 
 You need Raycast, Node.js, npm, Swift, and the Xcode command-line tools.
