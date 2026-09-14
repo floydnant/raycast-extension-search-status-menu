@@ -4,6 +4,10 @@ Search the apps and controls on the right side of the macOS menu bar from
 Raycast. Press Return to open the selected item. Press Command+Return to open
 its alternate or context menu when the app provides one.
 
+Search matches the status item's title, its app name, and its bundle identifier.
+An item titled "waveform" from Dictator therefore appears when you search for
+"Dictator".
+
 The extension uses a small Swift helper because Raycast's TypeScript API does
 not expose other apps' status items. The helper finds them through the macOS
 Accessibility API and activates them with `AXPress`. It only falls back to a

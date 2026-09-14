@@ -69,6 +69,17 @@ function subtitle(item: MenuBarItem): string | undefined {
   return item.processName;
 }
 
+function searchKeywords(item: MenuBarItem): string[] {
+  return [item.processName, item.bundleId ?? ""]
+    .map((keyword) => keyword.trim())
+    .filter(
+      (keyword, index, keywords) =>
+        keyword.length > 0 &&
+        keyword.toLowerCase() !== item.title.toLowerCase() &&
+        keywords.indexOf(keyword) === index,
+    );
+}
+
 async function performClick(item: MenuBarItem, button: "left" | "right") {
   await closeMainWindow();
   // Let Raycast dismiss before the native menu or popover opens.
@@ -169,6 +180,7 @@ export default function SearchStatusMenu() {
             key={`${item.bundleId}-${idx}-${item.position[0]}`}
             title={title}
             subtitle={subtitle(item)}
+            keywords={searchKeywords(item)}
             icon={
               appPath
                 ? { fileIcon: appPath }
