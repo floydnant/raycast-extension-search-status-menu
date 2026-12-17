@@ -1,122 +1,26 @@
 import Cocoa
 
-// MARK: - Status Menu Helper CLI
-// Enumerates macOS menu bar items via Accessibility API
-// and activates them through the Accessibility API.
-//
 // Usage:
-//   status-menu-helper scan              → JSON array of menu bar items
-//   status-menu-helper activate PID INDEX left TITLE
-//   status-menu-helper activate PID INDEX right TITLE
+//   status-menu-helper scan                       One sorted JSON result
+//   status-menu-helper scan --stream [BUNDLE ...] One JSON line per app
+//   status-menu-helper activate PID INDEX left|right TITLE [BUNDLE ONLY_ITEM IDENTIFIER]
 
-struct MenuBarItem: Codable {
+struct MenuBarItem: Encodable {
     let title: String
     let processName: String
     let bundleId: String?
     let position: [CGFloat]
     let size: [CGFloat]
-    let index: Int
+    var index: Int
     let pid: pid_t
     let menuBarIndex: Int
+    let isOnlyItem: Bool
+    let identifier: String?
 }
 
-struct ScanResult: Codable {
+struct ScanResult: Encodable {
     let permitted: Bool
     let items: [MenuBarItem]
-}
-
-// MARK: - Accessibility Permission Check
-
-func isAccessibilityPermitted() -> Bool {
-    return AXIsProcessTrusted()
-}
-
-// MARK: - Scan Menu Bar Items
-
-func scanMenuBarItems() -> ScanResult {
-    guard isAccessibilityPermitted() else {
-        return ScanResult(permitted: false, items: [])
-    }
-
-    var items: [MenuBarItem] = []
-    let runningApps = NSWorkspace.shared.runningApplications
-
-    for app in runningApps {
-        guard app.activationPolicy == .regular || app.activationPolicy == .accessory else {
-            continue
-        }
-
-        let pid = app.processIdentifier
-        let axApp = AXUIElementCreateApplication(pid)
-
-        // Quick check: does this process have an extras menu bar?
-        var extrasBarValue: CFTypeRef?
-        let extrasResult = AXUIElementCopyAttributeValue(axApp, "AXExtrasMenuBar" as CFString, &extrasBarValue)
-        guard extrasResult == .success, let extrasBar = extrasBarValue else { continue }
-
-        var childrenValue: CFTypeRef?
-        let childResult = AXUIElementCopyAttributeValue(extrasBar as! AXUIElement, kAXChildrenAttribute as CFString, &childrenValue)
-        guard childResult == .success, let children = childrenValue as? [AXUIElement] else { continue }
-
-        for (childIndex, child) in children.enumerated() {
-            var titleValue: CFTypeRef?
-            AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleValue)
-            let title = (titleValue as? String) ?? ""
-
-            var positionValue: CFTypeRef?
-            var sizeValue: CFTypeRef?
-            AXUIElementCopyAttributeValue(child, kAXPositionAttribute as CFString, &positionValue)
-            AXUIElementCopyAttributeValue(child, kAXSizeAttribute as CFString, &sizeValue)
-
-            var point = CGPoint.zero
-            var size = CGSize.zero
-            if let posVal = positionValue {
-                AXValueGetValue(posVal as! AXValue, .cgPoint, &point)
-            }
-            if let sizeVal = sizeValue {
-                AXValueGetValue(sizeVal as! AXValue, .cgSize, &size)
-            }
-
-            let displayName = title.isEmpty ? (app.localizedName ?? "Unknown") : title
-            items.append(MenuBarItem(
-                title: displayName,
-                processName: app.localizedName ?? "Unknown",
-                bundleId: app.bundleIdentifier,
-                position: [point.x, point.y],
-                size: [size.width, size.height],
-                index: items.count,
-                pid: pid,
-                menuBarIndex: childIndex
-            ))
-        }
-    }
-
-    // Sort by X position (left to right) to match visual order
-    items.sort { $0.position[0] < $1.position[0] }
-    // Re-index after sort
-    for i in items.indices {
-        items[i] = MenuBarItem(
-            title: items[i].title,
-            processName: items[i].processName,
-            bundleId: items[i].bundleId,
-            position: items[i].position,
-            size: items[i].size,
-            index: i,
-            pid: items[i].pid,
-            menuBarIndex: items[i].menuBarIndex
-        )
-    }
-
-    return ScanResult(permitted: true, items: items)
-}
-
-// MARK: - Activate Menu Bar Item
-
-func displayTitle(for element: AXUIElement, fallback: String) -> String {
-    var titleValue: CFTypeRef?
-    AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleValue)
-    let title = (titleValue as? String) ?? ""
-    return title.isEmpty ? fallback : title
 }
 
 func menuBarChildren(pid: pid_t) -> [AXUIElement]? {
@@ -126,7 +30,7 @@ func menuBarChildren(pid: pid_t) -> [AXUIElement]? {
         axApp,
         "AXExtrasMenuBar" as CFString,
         &extrasBarValue
-    ) == .success, let extrasBar = extrasBarValue else {
+    ) == .success, let extrasBar = extrasBarValue, CFGetTypeID(extrasBar) == AXUIElementGetTypeID() else {
         return nil
     }
 
@@ -141,22 +45,152 @@ func menuBarChildren(pid: pid_t) -> [AXUIElement]? {
     return childrenValue as? [AXUIElement]
 }
 
-func resolvedItem(pid: pid_t, index: Int, expectedTitle: String) -> AXUIElement? {
-    guard let children = menuBarChildren(pid: pid) else { return nil }
-    let appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "Unknown"
+// MARK: - Scan
 
-    if children.indices.contains(index) {
-        let indexedItem = children[index]
-        if displayTitle(for: indexedItem, fallback: appName) == expectedTitle {
-            return indexedItem
+func attributes(for element: AXUIElement) -> [AnyObject]? {
+    let names = [kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXIdentifierAttribute]
+    var result: CFArray?
+    let status = AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &result)
+    if status == .success, let values = result as? [AnyObject], values.count == names.count {
+        return values
+    }
+    // Older accessibility implementations may only support individual reads.
+    guard status != .cannotComplete, status != .invalidUIElement else { return nil }
+    return names.map { name in
+        var value: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        return value ?? NSNull()
+    }
+}
+
+func scanApp(pid: pid_t, name: String, bundleId: String?) -> [MenuBarItem] {
+    guard let children = menuBarChildren(pid: pid) else { return [] }
+    return children.enumerated().compactMap { index, child in
+        guard let values = attributes(for: child) else { return nil }
+        let title = values[0] as? String ?? ""
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        // Missing attributes can be CFNull or an AXValue containing an error.
+        if CFGetTypeID(values[1]) == AXValueGetTypeID() {
+            AXValueGetValue(values[1] as! AXValue, .cgPoint, &point)
+        }
+        if CFGetTypeID(values[2]) == AXValueGetTypeID() {
+            AXValueGetValue(values[2] as! AXValue, .cgSize, &size)
+        }
+        return MenuBarItem(
+            title: title.isEmpty ? name : title,
+            processName: name,
+            bundleId: bundleId,
+            position: [point.x, point.y],
+            size: [size.width, size.height],
+            index: index,
+            pid: pid,
+            menuBarIndex: index,
+            isOnlyItem: children.count == 1,
+            identifier: values[3] as? String
+        )
+    }
+}
+
+func scanMenuBarItems(preferredBundles: Set<String>, onItems: @escaping ([MenuBarItem]) -> Void) {
+    // Limit slow requests in this scan process only. Activation has its own process.
+    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1)
+    let workers = OperationQueue()
+    workers.qualityOfService = .userInitiated
+    workers.maxConcurrentOperationCount = 8
+    let outputLock = NSLock()
+
+    let apps = NSWorkspace.shared.runningApplications.filter {
+        $0.activationPolicy == .regular || $0.activationPolicy == .accessory
+    }.sorted {
+        preferredBundles.contains($0.bundleIdentifier ?? "") &&
+            !preferredBundles.contains($1.bundleIdentifier ?? "")
+    }
+
+    for app in apps {
+        let pid = app.processIdentifier
+        let name = app.localizedName ?? "Unknown"
+        let bundleId = app.bundleIdentifier
+        workers.addOperation {
+            let items = scanApp(pid: pid, name: name, bundleId: bundleId)
+            guard !items.isEmpty else { return }
+            outputLock.lock()
+            defer { outputLock.unlock() }
+            onItems(items)
+        }
+    }
+    workers.waitUntilAllOperationsAreFinished()
+}
+
+func writeResult(_ result: ScanResult) {
+    do {
+        var data = try JSONEncoder().encode(result)
+        data.append(0x0A)
+        try FileHandle.standardOutput.write(contentsOf: data)
+    } catch {
+        fputs("Failed to write menu bar items: \(error)\n", stderr)
+        exit(1)
+    }
+}
+
+func scan(stream: Bool, preferredBundles: Set<String>) {
+    guard AXIsProcessTrusted() else {
+        writeResult(ScanResult(permitted: false, items: []))
+        return
+    }
+
+    var items: [MenuBarItem] = []
+    scanMenuBarItems(preferredBundles: preferredBundles) { batch in
+        if stream {
+            writeResult(ScanResult(permitted: true, items: batch))
+        } else {
+            items.append(contentsOf: batch)
         }
     }
 
-    // Items can move between the initial scan and activation. Match by title if
-    // the saved child index no longer points to the same accessibility element.
-    return children.first {
-        displayTitle(for: $0, fallback: appName) == expectedTitle
+    if !stream {
+        items.sort { $0.position[0] < $1.position[0] }
+        for i in items.indices { items[i].index = i }
+        writeResult(ScanResult(permitted: true, items: items))
     }
+}
+
+// MARK: - Activation
+
+func stringAttribute(_ attribute: String, of element: AXUIElement) -> String {
+    var value: CFTypeRef?
+    AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+    return value as? String ?? ""
+}
+
+func resolvedItem(
+    pid: pid_t, index: Int, expectedTitle: String,
+    bundleId: String, wasOnlyItem: Bool, identifier: String
+) -> AXUIElement? {
+    var app = NSRunningApplication(processIdentifier: pid)
+    if !bundleId.isEmpty, app?.bundleIdentifier != bundleId {
+        // The app may have restarted while the list was open.
+        let matches = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+        guard matches.count == 1 else { return nil }
+        app = matches[0]
+    }
+    guard let app, let children = menuBarChildren(pid: app.processIdentifier) else { return nil }
+
+    func matchesTitle(_ child: AXUIElement) -> Bool {
+        let title = stringAttribute(kAXTitleAttribute, of: child)
+        return (title.isEmpty ? app.localizedName ?? "Unknown" : title) == expectedTitle
+    }
+
+    // A timer or a battery reading can change even between a live scan and Return.
+    if !identifier.isEmpty {
+        let matches = children.filter { stringAttribute(kAXIdentifierAttribute, of: $0) == identifier }
+        if matches.count == 1 { return matches[0] }
+        // A missing identifier must not fall through to a different item with the same title.
+        return matches.first(where: matchesTitle)
+    }
+    if wasOnlyItem && children.count == 1 { return children[0] }
+    if children.indices.contains(index), matchesTitle(children[index]) { return children[index] }
+    return children.first(where: matchesTitle)
 }
 
 func supportedActions(for element: AXUIElement) -> [String] {
@@ -213,21 +247,7 @@ func rightClick(element: AXUIElement) -> Bool {
     return true
 }
 
-func activateMenuBarItem(
-    pid: pid_t,
-    index: Int,
-    expectedTitle: String,
-    button: String
-) -> Bool {
-    guard isAccessibilityPermitted() else {
-        fputs("Error: Accessibility permission is not granted\n", stderr)
-        return false
-    }
-    guard let item = resolvedItem(pid: pid, index: index, expectedTitle: expectedTitle) else {
-        fputs("Error: Status item is no longer available\n", stderr)
-        return false
-    }
-
+func activateMenuBarItem(_ item: AXUIElement, button: String) -> Bool {
     if button == "right" {
         if supportedActions(for: item).contains(kAXShowMenuAction as String),
            AXUIElementPerformAction(item, kAXShowMenuAction as CFString) == .success {
@@ -247,7 +267,6 @@ func activateMenuBarItem(
 }
 
 // MARK: - Main
-
 let args = CommandLine.arguments
 
 guard args.count >= 2 else {
@@ -259,14 +278,8 @@ let command = args[1]
 
 switch command {
 case "scan":
-    let result = scanMenuBarItems()
-    let encoder = JSONEncoder()
-    if let data = try? encoder.encode(result), let json = String(data: data, encoding: .utf8) {
-        print(json)
-    } else {
-        fputs("Error: Failed to encode scan result\n", stderr)
-        exit(1)
-    }
+    let stream = args.dropFirst(2).first == "--stream"
+    scan(stream: stream, preferredBundles: Set(args.dropFirst(3)))
 
 case "activate":
     guard args.count >= 6,
@@ -275,14 +288,22 @@ case "activate":
         fputs("Usage: status-menu-helper activate PID INDEX [left|right] TITLE\n", stderr)
         exit(1)
     }
-    let button = args[4]
-    let expectedTitle = args[5]
-    guard activateMenuBarItem(
+    guard AXIsProcessTrusted() else {
+        fputs("Error: Accessibility permission is not granted\n", stderr)
+        exit(2)
+    }
+    guard let item = resolvedItem(
         pid: pid,
         index: index,
-        expectedTitle: expectedTitle,
-        button: button
+        expectedTitle: args[5],
+        bundleId: args.count > 6 ? args[6] : "",
+        wasOnlyItem: args.count > 7 && args[7] == "true",
+        identifier: args.count > 8 ? args[8] : ""
     ) else {
+        fputs("Error: Status item is no longer available\n", stderr)
+        exit(2)
+    }
+    guard activateMenuBarItem(item, button: args[4]) else {
         fputs("Error: Could not activate status item\n", stderr)
         exit(2)
     }

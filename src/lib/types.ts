@@ -1,7 +1,9 @@
 export interface MenuBarItem {
   title: string;
   processName: string;
-  bundleId: string | null;
+  bundleId?: string;
+  identifier?: string;
+  isOnlyItem: boolean;
   position: [number, number];
   size: [number, number];
   pid: number;

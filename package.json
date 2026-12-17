@@ -32,6 +32,7 @@
   },
   "scripts": {
     "build": "ray build -e dist",
+    "test": "tsc && node --test tests/*.test.mjs",
     "dev": "ray develop",
     "fix-lint": "ray lint --fix",
     "lint": "ray lint",

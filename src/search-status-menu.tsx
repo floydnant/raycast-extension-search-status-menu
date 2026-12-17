@@ -13,7 +13,7 @@ import {
 import { useCachedPromise } from "@raycast/utils";
 import { useMemo } from "react";
 import { activateMenuBarItem } from "./lib/status-menu-activator";
-import { scanMenuBarItems } from "./lib/status-menu-scanner";
+import { useMenuBarItems } from "./lib/use-menu-bar-items";
 import type { MenuBarItem } from "./lib/types";
 
 // Map bundleId → app icon path via Raycast's getApplications
@@ -36,7 +36,7 @@ function useAppIcons() {
 function deduplicateItems(items: MenuBarItem[]): MenuBarItem[] {
   const seen = new Map<string, MenuBarItem>();
   for (const item of items) {
-    const key = `${item.title}::${item.bundleId}`;
+    const key = `${item.title}::${item.bundleId ?? item.pid}`;
     const existing = seen.get(key);
     if (!existing || item.position[0] > existing.position[0]) {
       seen.set(key, item);
@@ -85,7 +85,7 @@ async function performClick(item: MenuBarItem, button: "left" | "right") {
   // Let Raycast dismiss before the native menu or popover opens.
   await new Promise((r) => setTimeout(r, 150));
   try {
-    await activateMenuBarItem(item.pid, item.menuBarIndex, item.title, button);
+    await activateMenuBarItem(item, button);
   } catch {
     await showHUD(
       button === "left"
@@ -96,19 +96,11 @@ async function performClick(item: MenuBarItem, button: "left" | "right") {
 }
 
 export default function SearchStatusMenu() {
-  const {
-    data: scanResult,
-    isLoading,
-    error,
-    revalidate,
-  } = useCachedPromise(scanMenuBarItems, [], {
-    keepPreviousData: true,
-  });
-
+  const { items, permitted, isLoading, error, revalidate } = useMenuBarItems();
   const appIcons = useAppIcons();
 
   // Handle accessibility permission denied
-  if (scanResult && !scanResult.permitted) {
+  if (!permitted) {
     return (
       <List>
         <List.EmptyView
@@ -164,20 +156,35 @@ export default function SearchStatusMenu() {
     );
   }
 
-  const items = scanResult ? deduplicateItems(scanResult.items) : [];
-
   return (
     <List
       isLoading={isLoading}
       searchBarPlaceholder="Search status menu items..."
     >
-      {items.map((item, idx) => {
+      <List.EmptyView
+        title={
+          isLoading ? "Checking menu bar items…" : "No matching menu items"
+        }
+        actions={
+          <ActionPanel>
+            <Action
+              title="Refresh"
+              icon={Icon.ArrowClockwise}
+              shortcut={Keyboard.Shortcut.Common.Refresh}
+              onAction={revalidate}
+            />
+          </ActionPanel>
+        }
+      />
+      {deduplicateItems(items).map((item) => {
+        const id = `${item.pid}:${item.menuBarIndex}`;
         const title = displayTitle(item);
         const appPath = item.bundleId ? appIcons.get(item.bundleId) : undefined;
 
         return (
           <List.Item
-            key={`${item.bundleId}-${idx}-${item.position[0]}`}
+            key={id}
+            id={id}
             title={title}
             subtitle={subtitle(item)}
             keywords={searchKeywords(item)}
